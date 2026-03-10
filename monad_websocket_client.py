@@ -10,8 +10,14 @@ import logging
 from typing import Dict, Any, Optional, List, Callable
 from datetime import datetime
 import websockets
-from websockets.client import WebSocketClientProtocol
+from websockets.client import WebSocketClientProtocol as WSClient  # Use alias to avoid deprecation warning
 from websockets.exceptions import ConnectionClosed, WebSocketException
+
+# For newer versions of websockets, use this instead:
+try:
+    from websockets.client import ClientConnection as WebSocketClientProtocol
+except ImportError:
+    WebSocketClientProtocol = WSClient
 
 # Configure logging
 logging.basicConfig(
@@ -323,6 +329,45 @@ class MonadWebSocketClient:
             logger.error(f"Error in listen loop: {e}")
             self.running = False
 
+    async def _message_handler(self):
+        """
+        Internal message handler that processes messages and routes them appropriately.
+        This runs concurrently with sending requests.
+        """
+        if not self.ws:
+            return
+
+        try:
+            while self.running:
+                try:
+                    # Use wait_for to prevent blocking forever
+                    message = await asyncio.wait_for(self.ws.recv(), timeout=0.1)
+                    data = json.loads(message)
+
+                    # First check if this is a response to a pending request
+                    if "id" in data and data["id"] in self.pending_requests:
+                        await self._handle_response(data)
+                    # Then check if it's a subscription notification
+                    elif "method" in data:
+                        await self._handle_subscription_message(data)
+                    else:
+                        logger.debug(f"Unknown message: {data}")
+
+                except asyncio.TimeoutError:
+                    continue
+                except json.JSONDecodeError as e:
+                    logger.error(f"Failed to parse message: {e}")
+                except ConnectionClosed:
+                    logger.warning("Connection closed in message handler")
+                    self.running = False
+                    break
+                except Exception as e:
+                    logger.error(f"Error in message handler: {e}")
+
+        except Exception as e:
+            logger.error(f"Fatal error in message handler: {e}")
+            self.running = False
+
     async def run_with_reconnect(self):
         """
         Run the client with automatic reconnection on disconnection.
@@ -392,6 +437,9 @@ async def main():
         return
 
     try:
+        # Start the message handler in the background
+        message_task = asyncio.create_task(client._message_handler())
+
         # Subscribe to different event types
 
         # 1. Subscribe to new block headers
@@ -411,24 +459,30 @@ async def main():
         await client.subscribe_logs()
 
         # 3. Subscribe to pending transactions (optional - can be noisy)
+        # Note: This might not be supported on all nodes
         # await client.subscribe_pending_transactions()
 
         # 4. Subscribe to Monad-specific events (if available)
         # These provide additional details not in standard Ethereum events
         # await client.subscribe_monad_new_heads()
 
-        # Start listening for events
+        # Wait for the message handler to complete (it runs until connection closes)
         logger.info("Listening for events... Press Ctrl+C to stop")
-        await client.listen()
+        await message_task
 
     except KeyboardInterrupt:
         logger.info("\nShutting down...")
+        client.running = False
     except Exception as e:
         logger.error(f"Unexpected error: {e}")
+        client.running = False
     finally:
         # Unsubscribe from all subscriptions
         for sub_name, sub_id in list(client.subscriptions.items()):
-            await client.unsubscribe(sub_id)
+            try:
+                await client.unsubscribe(sub_id)
+            except:
+                pass  # Ignore errors during cleanup
 
         # Disconnect
         await client.disconnect()
