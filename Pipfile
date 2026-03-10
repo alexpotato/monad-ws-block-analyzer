@@ -1,0 +1,23 @@
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+websockets = ">=11.0"
+aiohttp = ">=3.8.0"
+
+[dev-packages]
+pytest = "*"
+pytest-asyncio = "*"
+black = "*"
+flake8 = "*"
+
+[requires]
+python_version = "3.9"
+
+[scripts]
+client = "python monad_websocket_client.py"
+analyzer = "python monad_event_analyzer.py"
+format = "black *.py"
+lint = "flake8 *.py"
